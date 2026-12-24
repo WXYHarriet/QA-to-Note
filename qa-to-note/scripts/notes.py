@@ -37,8 +37,11 @@ def read(p):
     return p.read_bytes().decode() if p.exists() else None
 
 
+MAX_DEPTH = 5
+
+
 def scan(text):
-    """Index ATX heading boundaries outside fenced code."""
+    """Recognize existing H6 boundaries too, even though writes stop at H5."""
     parents, entries, fence, pos = [], [], None, 0
     for line in text.splitlines(True):
         start, pos = pos, pos + len(line)
@@ -65,11 +68,53 @@ def scan(text):
 BLOCK = re.compile(r"(?m)^<!-- qtn:([a-f0-9]{64}) -->\r?\n(.*?)^<!-- /qtn -->", re.S)
 
 
-def update(text, item):
-    names = item["path"]
-    check(isinstance(names, list) and 1 <= len(names) <= 6, "标题路径须为 1 到 6 级数组")
+def validate_path(names):
+    check(isinstance(names, list) and 1 <= len(names) <= MAX_DEPTH, "最多 H5")
     check(all(isinstance(n, str) and n.strip() and n == n.strip() and
               not re.search(r"[\r\n]|\s+#*$|<!--", n) for n in names), "标题无效")
+
+
+def group_marker(name):
+    return f"<!-- qtn-group:{digest(name)} -->"
+
+
+def detach(text, source, destination):
+    """Move only a standalone, intact managed leaf. Never overwrite a destination."""
+    validate_path(source)
+    entries = scan(text)
+    src, dst = tuple(source), tuple(destination)
+    matches = [i for i, e in enumerate(entries) if e[0] == src]
+    check(len(matches) == 1, "来源条目缺失或重名")
+    check(not any(e[0] == dst for e in entries), "目标已存在，请先核对")
+    i = matches[0]
+    _, depth, start, body_start = entries[i]
+    check(depth <= MAX_DEPTH, "最多 H5，保留已有 H6，不自动迁移")
+    following = entries[i+1:]
+    check(not following or following[0][1] <= depth, "含子标题的条目不能自动移动")
+    end = following[0][2] if following else len(text)
+    section = text[body_start:end].strip()
+    match = BLOCK.fullmatch(section)
+    check(match and section.count("<!-- qtn:") == 1 and digest(match[2]) == match[1],
+          "仅能移动正文完整且无手写内容的自动条目")
+    # Prune only parents we created that would otherwise become empty.
+    for parent, level, offset, content in reversed(entries[:i]):
+        if level >= depth:
+            break
+        if following and following[0][1] > level:
+            break
+        if dst[:len(parent)] == parent or text[content:start].strip() != group_marker(parent[-1]):
+            break
+        start, depth = offset, level
+    return text[:start] + text[end:], match[2]
+
+
+def update(text, item):
+    names = item["path"]
+    validate_path(names)
+    if "from" in item:
+        check("rename" not in item, "移动时请在目标路径中指定新标题")
+        text, previous = detach(text, item["from"], names)
+        item = {"body": previous, **item}
     body = item["body"].strip().replace("\r\n", "\n")
     check(body and "<!--" not in body and not scan(body), "正文应非空且不含子标题或 HTML 注释")
     nl = "\r\n" if "\r\n" in text else "\n"
@@ -84,6 +129,7 @@ def update(text, item):
         check(len(matches)==1 and not any(e[0]==tuple(names[:-1]+[new_name]) for e in entries),
               "原条目缺失或目标重名")
         e = matches[0]
+        check(e[1] <= MAX_DEPTH, "最多 H5，保留已有 H6，不自动改名")
         end = next((other[2] for other in entries if other[2] > e[2]), len(text))
         check(BLOCK.fullmatch(text[e[3]:end].strip()) and
               (end == len(text) or next(x[1] for x in entries if x[2] == end) <= e[1]),
@@ -96,13 +142,16 @@ def update(text, item):
         found = [j for j, e in enumerate(entries) if e[0] == tuple(names[:i+1])]
         check(len(found) <= 1, "同一路径存在多个标题，请先选择具体位置")
         if not found:
-            for part in names[i:]:
+            for index, part in enumerate(names[i:], i):
                 depth += 1
-                check(depth <= 6, "目录层级过深")
+                check(depth <= MAX_DEPTH, "最多 H5，请将更细的内容写入正文")
                 headings.append("#" * depth + " " + part)
+                if index < len(names)-1:
+                    headings[-1] += nl + group_marker(part)
             break
         j = found[0]
         _, depth, _, start = entries[j]
+        check(depth <= MAX_DEPTH, "最多 H5，保留已有 H6，不自动写入")
         following = entries[j+1:]
         insert = next((e[2] for e in following if e[1] <= depth), len(text))
         if i == len(names)-1:
@@ -199,7 +248,11 @@ def execute(action, file, data):
         return dict(status="undone", version=digest(new))
     check(action in ("apply","preview") and data["version"] == version, "版本冲突，请重新读取")
     text, seen = old or "", set()
+    layout = data.get("layout", "auto")
+    check(layout in ("auto", "custom"), "未知标题布局")
     for item in data["items"]:
+        check(layout == "custom" or 2 <= len(item["path"]) <= MAX_DEPTH,
+              "自动分层需要 2 到 5 级标题，最多 H5")
         text = update(text, item)
         path = tuple(item["path"])
         check(path not in seen, "同轮同一条目请合并后再提交")
